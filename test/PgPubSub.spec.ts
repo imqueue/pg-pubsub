@@ -304,6 +304,49 @@ describe('PgPubSub', () => {
                 'TestTwo',
             ]);
         });
+        it('re-listens every channel when several attempts failed first', async () => {
+            await pubSub.connect();
+            await pubSub.listen('TestOne');
+            await pubSub.listen('TestTwo');
+
+            const lost = pubSub.pgClient;
+            const listened: string[] = [];
+            let calls = 0;
+
+            pubSub.options.retryLimit = Infinity;
+            pubSub.on('error', () => {
+                /* each failed attempt is reported here */
+            });
+            pubSub.on('listen', (channel: unknown) =>
+                listened.push(String(channel)),
+            );
+
+            Client.prototype.connect = function (this: any) {
+                if (++calls <= 3) {
+                    process.nextTick(() => this.emit('end'));
+
+                    return Promise.reject(new Error('connect ECONNREFUSED'));
+                }
+
+                this.emit('connect');
+
+                return Promise.resolve();
+            } as any;
+
+            const reconnected = new Promise(resolve =>
+                pubSub.once('reconnect', resolve),
+            );
+
+            lost.emit('end');
+
+            assert.equal(await reconnected, 4);
+            assert.equal(calls, 4);
+            assert.deepEqual(listened.sort(), ['TestOne', 'TestTwo']);
+            assert.deepEqual(pubSub.activeChannels().sort(), [
+                'TestOne',
+                'TestTwo',
+            ]);
+        });
         it('should re-subscribe all channels', (_: unknown, done: (
             err?: Error,
         ) => void) => {
