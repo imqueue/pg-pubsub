@@ -850,8 +850,12 @@ export class PgPubSub extends EventEmitter {
         this.attachClientHandlers();
 
         // preserve known channels, so onReconnect() re-creates their locks
-        // against the new client
-        this.reListenChannels = channels;
+        // against the new client. Merged, not replaced: after a failed
+        // attempt the locks are already gone, and replacing would leave
+        // nothing to re-listen once a later attempt succeeds
+        this.reListenChannels = [
+            ...new Set([...(this.reListenChannels ?? []), ...channels]),
+        ];
     }
 
     /**
