@@ -326,11 +326,18 @@ export class PgPubSub extends EventEmitter {
 
         this.options = { ...DefaultOptions, ...options };
 
-        this.onNotification = this.options.executionLock
+        // pg calls these as event listeners and drops what they return, so a
+        // rejection they let through would be unhandled and end the process
+        const onNotification = this.options.executionLock
             ? this.onNotificationLockExec.bind(this)
             : this.onNotification.bind(this);
+        const onReconnect = this.onReconnect.bind(this);
+
+        this.onNotification = (notification: Notification) =>
+            onNotification(notification).catch(err => this.emitError(err));
+        this.onReconnect = () =>
+            onReconnect().catch(err => this.emitError(err));
         this.reconnect = this.reconnect.bind(this);
-        this.onReconnect = this.onReconnect.bind(this);
 
         this.client = (this.options.pgClient ||
             new Client(this.options)) as PgClient;
@@ -369,15 +376,34 @@ export class PgPubSub extends EventEmitter {
     /**
      * Establishes re-connectable database connection
      *
+     * @remarks
+     * Rejects when the connection cannot be made, with the error the database
+     * or the network gave. A lost or failed connection is retried in the
+     * background either way: after `retryDelay`, doubling on each failure up
+     * to `retryDelayMax`, and every failed attempt is reported through the
+     * `'error'` event, or the logger when nothing listens to it.
      */
     public async connect(): Promise<void> {
+        return this.establish(false);
+    }
+
+    /**
+     * Connects the current pg client.
+     *
+     * @param report - whether to report a failure the client gives only
+     *        through the promise its own `connect()` returns, as pg 8 does for
+     *        every failure to connect; one it emits as `'error'` is reported
+     *        already
+     */
+    private establish(report: boolean): Promise<void> {
         return new Promise((resolve, reject) => {
-            const onConnect = async () => {
-                await this.setAppName();
-                await this.setProcessId();
-                this.emit('connect');
-                resolve();
+            const onConnect = () => {
                 cleanup();
+                (async () => {
+                    await this.setAppName();
+                    await this.setProcessId();
+                    this.emit('connect');
+                })().then(resolve, reject);
             };
 
             const onError = (err: any) => {
@@ -394,8 +420,19 @@ export class PgPubSub extends EventEmitter {
             this.pgClient.once('connect', onConnect);
             this.once('error', onError);
 
-            // eslint-disable-next-line @typescript-eslint/no-floating-promises
-            this.pgClient.connect();
+            // pg 8 reports a failure to connect only through the promise
+            // connect() returns, never as an 'error' event
+            try {
+                Promise.resolve(this.pgClient.connect()).catch(err => {
+                    if (report) {
+                        this.emitError(err);
+                    }
+
+                    onError(err);
+                });
+            } catch (err) {
+                onError(err);
+            }
         });
     }
 
@@ -713,18 +750,19 @@ export class PgPubSub extends EventEmitter {
      */
     private async onReconnect(): Promise<void> {
         const channels = this.reListenChannels ?? Object.keys(this.locks);
+        const retries = this.retry;
 
         this.reListenChannels = undefined;
+        this.retry = 0;
 
         this.logger.info(
-            `PgPubSub: reconnected after ${this.retry} retry(-ies), ` +
+            `PgPubSub: reconnected after ${retries} retry(-ies), ` +
                 `re-subscribing ${channels.length} channel(s)`,
         );
 
         await Promise.all(channels.map(channel => this.listen(channel)));
 
-        this.emit('reconnect', this.retry);
-        this.retry = 0;
+        this.emit('reconnect', retries);
     }
 
     /**
@@ -740,34 +778,55 @@ export class PgPubSub extends EventEmitter {
             return this.reconnectTimer as any as number;
         }
 
-        this.reconnectTimer = setTimeout(
-            async () => {
-                this.reconnectTimer = undefined;
-
-                if (this.options.retryLimit <= ++this.retry) {
-                    this.emitError(
-                        new Error(
-                            `Connect failed after ${this.retry} retries...`,
-                        ),
-                    );
-
-                    return this.close();
-                }
-
-                this.recreateClient();
-                this.setOnceHandler(['connect'], this.onReconnect);
-
-                try {
-                    await this.connect();
-                } catch {
-                    /* ignore */
-                }
-            },
-
-            this.options.retryDelay,
-        );
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = undefined;
+            this.reconnectNow().catch(err => this.emitError(err));
+        }, this.reconnectDelay());
 
         return this.reconnectTimer as any as number;
+    }
+
+    /**
+     * Delay before the next reconnect attempt: `retryDelay` doubled for each
+     * attempt that failed since the last successful connection, at most
+     * `retryDelayMax`.
+     */
+    private reconnectDelay(): number {
+        const { retryDelay, retryDelayMax } = this.options;
+
+        return Math.min(
+            retryDelay * 2 ** this.retry,
+            Math.max(retryDelay, retryDelayMax),
+        );
+    }
+
+    /**
+     * One reconnect attempt. A failure is reported, never thrown.
+     */
+    private async reconnectNow(): Promise<void> {
+        if (this.destroyed) {
+            return;
+        }
+
+        if (this.options.retryLimit <= ++this.retry) {
+            this.emitError(
+                new Error(`Connect failed after ${this.retry} retries...`),
+            );
+
+            await this.close();
+
+            return;
+        }
+
+        this.recreateClient();
+        this.setOnceHandler(['connect'], this.onReconnect);
+
+        try {
+            await this.establish(true);
+        } catch {
+            // reported by establish(); the failed client ending arms the
+            // next attempt
+        }
     }
 
     /**
@@ -859,7 +918,9 @@ export class PgPubSub extends EventEmitter {
             await lock.init();
 
             if (!uniqueKey) {
-                lock.onRelease(chan => this.listen(chan));
+                lock.onRelease(chan => {
+                    this.listen(chan).catch(err => this.emitError(err));
+                });
                 lock.onAcquire(chan =>
                     this.subscribe(chan).catch(err => this.logger.error(err)),
                 );

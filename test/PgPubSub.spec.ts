@@ -197,6 +197,113 @@ describe('PgPubSub', () => {
                 );
             }
         });
+        it('rejects connect() when the first connection is refused, leaving nothing unhandled', async () => {
+            const unhandled: unknown[] = [];
+            const onUnhandled = (reason: unknown) => unhandled.push(reason);
+            const reported: string[] = [];
+
+            process.on('unhandledRejection', onUnhandled);
+
+            // pg 8: a failure to connect rejects the promise connect()
+            // returns, emits no 'error', and the client then ends
+            Client.prototype.connect = function (this: any) {
+                process.nextTick(() => this.emit('end'));
+
+                return Promise.reject(new Error('connect ECONNREFUSED'));
+            } as any;
+
+            pubSub.on('error', err => reported.push(err.message));
+
+            try {
+                await assert.rejects(pubSub.connect(), /ECONNREFUSED/);
+                await new Promise(resolve => setTimeout(resolve, 100));
+            } finally {
+                process.off('unhandledRejection', onUnhandled);
+            }
+
+            assert.deepEqual(unhandled, []);
+            // every reconnect attempt is reported, then the give-up
+            assert.deepEqual(reported, [
+                'connect ECONNREFUSED',
+                'connect ECONNREFUSED',
+                `Connect failed after ${RETRY_LIMIT} retries...`,
+            ]);
+        });
+        it('backs off while the database is down, and starts over once connected', async () => {
+            const delays: number[] = [];
+            const retries: number[] = [];
+            const reconnectDelay = (pubSub as any).reconnectDelay.bind(pubSub);
+            let calls = 0;
+
+            (pubSub as any).reconnectDelay = () => {
+                const delay = reconnectDelay();
+
+                delays.push(delay);
+
+                return delay;
+            };
+            pubSub.options.retryLimit = Infinity;
+            pubSub.on('error', () => {
+                /* each failed attempt is reported here */
+            });
+            pubSub.on('reconnect', retry => retries.push(retry));
+
+            Client.prototype.connect = function (this: any) {
+                if (++calls <= 5) {
+                    process.nextTick(() => this.emit('end'));
+
+                    return Promise.reject(
+                        new Error('the database system is shutting down'),
+                    );
+                }
+
+                this.emit('connect');
+
+                return Promise.resolve();
+            } as any;
+
+            const reconnected = () =>
+                new Promise(resolve => pubSub.once('reconnect', resolve));
+
+            await assert.rejects(pubSub.connect());
+            await reconnected();
+
+            // retryDelay 10 doubling up to retryDelayMax 40 (test constants)
+            assert.deepEqual(delays, [10, 20, 40, 40, 40]);
+            assert.deepEqual(retries, [5]);
+
+            pubSub.pgClient.emit('end');
+            await reconnected();
+
+            assert.deepEqual(delays, [10, 20, 40, 40, 40, 10]);
+            assert.deepEqual(retries, [5, 1]);
+        });
+        it('re-listens every channel on the new connection', async () => {
+            await pubSub.connect();
+            await pubSub.listen('TestOne');
+            await pubSub.listen('TestTwo');
+
+            const lost = pubSub.pgClient;
+            const listened: string[] = [];
+
+            pubSub.on('listen', (channel: unknown) =>
+                listened.push(String(channel)),
+            );
+
+            const reconnected = new Promise(resolve =>
+                pubSub.once('reconnect', resolve),
+            );
+
+            lost.emit('end');
+            await reconnected;
+
+            assert.notEqual(pubSub.pgClient, lost);
+            assert.deepEqual(listened.sort(), ['TestOne', 'TestTwo']);
+            assert.deepEqual(pubSub.activeChannels().sort(), [
+                'TestOne',
+                'TestTwo',
+            ]);
+        });
         it('should re-subscribe all channels', (_: unknown, done: (
             err?: Error,
         ) => void) => {

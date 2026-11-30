@@ -25,6 +25,7 @@ import {
     EXECUTION_LOCK,
     IS_ONE_PROCESS,
     RETRY_DELAY,
+    RETRY_DELAY_MAX,
     RETRY_LIMIT,
 } from '../constants.js';
 
@@ -45,10 +46,20 @@ export interface PgPubSubOptions extends ClientConfig {
     pgClient?: Client;
 
     /**
-     * Specifies delay in milliseconds between re-connection retries
+     * Delay in milliseconds before the first re-connection attempt. Each
+     * further failed attempt doubles it, up to `retryDelayMax`; a successful
+     * connection starts it over. By default is set to `100ms`.
      *
      */
     retryDelay: number;
+
+    /**
+     * Longest delay in milliseconds between re-connection attempts, which the
+     * doubling delay grows to and then stays at while the database stays
+     * unreachable. By default is set to `10000ms` (`10sec`).
+     *
+     */
+    retryDelayMax: number;
 
     /**
      * Specifies maximum number of re-connection retries to process, before
@@ -113,6 +124,7 @@ export interface PgPubSubOptions extends ClientConfig {
 export const DefaultOptions: PgPubSubOptions = Object.freeze({
     retryLimit: RETRY_LIMIT,
     retryDelay: RETRY_DELAY,
+    retryDelayMax: RETRY_DELAY_MAX,
     singleListener: IS_ONE_PROCESS,
     acquireInterval: ACQUIRE_INTERVAL,
     filtered: false,
