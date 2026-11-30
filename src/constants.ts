@@ -44,10 +44,17 @@ export const SHUTDOWN_TIMEOUT = +(
 );
 
 /**
- * Delay in milliseconds between reconnect attempts after the PostgreSQL
- * connection drops.
+ * Delay in milliseconds before the first reconnect attempt after the PostgreSQL
+ * connection drops. Each further failed attempt doubles it, up to
+ * {@link RETRY_DELAY_MAX}.
  */
 export const RETRY_DELAY = 100;
+
+/**
+ * Longest delay in milliseconds between reconnect attempts, which the doubling
+ * delay grows to and then stays at while the database stays unreachable.
+ */
+export const RETRY_DELAY_MAX = 10000;
 
 /**
  * How many reconnect attempts to make before emitting `'error'` and giving up.

@@ -266,6 +266,15 @@ enable this feature, you can bypass `executionLock` as option and set it to
   (`connectionString` etc.) rather than a pre-made `pgClient` instance if
   you rely on reconnects. Do not cache the `pgClient` reference across
   reconnects.
+- **Reconnects back off** (since 3.1.0): the first attempt waits
+  `retryDelay` (100 ms), each failed one doubles the wait up to
+  `retryDelayMax` (10 s), and a successful connection starts it over, so a
+  database that is down for a while is asked every 10 s, not ten times a
+  second. Every failed attempt is reported through `'error'` (or the
+  logger). `connect()` rejects when the connection cannot be made - a
+  refused socket, or a database that is starting or shutting down - and
+  reconnecting goes on in the background either way; no failure to connect
+  is left as an unhandled rejection that would end the process.
 - **Graceful shutdown is opt-in**: importing the package no longer
   registers process signal handlers. Construct with `handleSignals: true`
   or call `enableGracefulShutdown()` to get SIGINT/SIGTERM/SIGABRT
