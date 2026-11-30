@@ -266,7 +266,7 @@ enable this feature, you can bypass `executionLock` as option and set it to
   (`connectionString` etc.) rather than a pre-made `pgClient` instance if
   you rely on reconnects. Do not cache the `pgClient` reference across
   reconnects.
-- **Reconnects back off** (since 3.1.0): the first attempt waits
+- **Reconnects back off** (since 3.0.10): the first attempt waits
   `retryDelay` (100 ms), each failed one doubles the wait up to
   `retryDelayMax` (10 s), and a successful connection starts it over, so a
   database that is down for a while is asked every 10 s, not ten times a
