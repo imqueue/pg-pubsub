@@ -845,7 +845,7 @@ export class PgPubSub extends EventEmitter {
             delete this.locks[channel];
         }
 
-        this.client.removeAllListeners();
+        this.retire(this.client);
         this.client = new Client(this.options) as PgClient;
         this.attachClientHandlers();
 
@@ -856,6 +856,24 @@ export class PgPubSub extends EventEmitter {
         this.reListenChannels = [
             ...new Set([...(this.reListenChannels ?? []), ...channels]),
         ];
+    }
+
+    /**
+     * Lets go of a replaced pg client for good.
+     *
+     * @remarks
+     * The client may still have its socket open: a server shutting down sends
+     * its FATAL error (57P01), which arms the reconnect, and closes the socket
+     * later - and pg reports that close as a second `'error'`. With no
+     * listener left that error would end the process, so one stays that
+     * swallows it, and the socket is closed here rather than waited for.
+     *
+     * @param client - the client being replaced
+     */
+    private retire(client: PgClient): void {
+        client.removeAllListeners();
+        client.on('error', () => undefined);
+        Promise.resolve(client.end()).catch(() => undefined);
     }
 
     /**

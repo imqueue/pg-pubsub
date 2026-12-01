@@ -265,7 +265,11 @@ enable this feature, you can bypass `executionLock` as option and set it to
   are single-use), so construct `PgPubSub` with connection options
   (`connectionString` etc.) rather than a pre-made `pgClient` instance if
   you rely on reconnects. Do not cache the `pgClient` reference across
-  reconnects.
+  reconnects. A replaced client is closed and keeps a listener that
+  swallows its last errors (since 3.0.11), so a server that sends its
+  FATAL error and closes the socket only later - as a database restarting
+  for maintenance does - cannot end the process with an unhandled
+  `'error'` event.
 - **Reconnects back off** (since 3.0.10): the first attempt waits
   `retryDelay` (100 ms), each failed one doubles the wait up to
   `retryDelayMax` (10 s), and a successful connection starts it over, so a

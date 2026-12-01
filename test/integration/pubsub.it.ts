@@ -25,6 +25,7 @@
  * Requires a database user with DDL privileges (lock schema bootstrap).
  */
 import assert from 'node:assert/strict';
+import { createConnection, createServer, type Server } from 'node:net';
 import { after, before, describe, it } from 'node:test';
 import { Client } from 'pg';
 import { type AnyJson, PgPubSub } from '../../src/index.js';
@@ -71,6 +72,45 @@ async function waitFor(
 
         await sleep(50);
     }
+}
+
+/**
+ * A TCP proxy in front of the server that passes everything through, but
+ * holds each client's socket open for `holdMs` after the server closes its
+ * side - as a managed database does while it shuts down, sending the FATAL
+ * error first and closing the socket some time later.
+ */
+async function slowCloseProxy(
+    holdMs: number,
+): Promise<{ dsn: string; server: Server }> {
+    const target = new URL(DSN);
+    const server = createServer(client => {
+        const upstream = createConnection(
+            Number(target.port || 5432),
+            target.hostname,
+        );
+
+        client.on('error', () => undefined);
+        upstream.on('error', () => undefined);
+        client.on('data', chunk => upstream.write(chunk));
+        upstream.on('data', chunk => client.write(chunk));
+        client.on('close', () => upstream.destroy());
+        upstream.on('close', () => {
+            setTimeout(() => client.destroy(), holdMs);
+        });
+    });
+
+    await new Promise<void>(resolve =>
+        server.listen(0, '127.0.0.1', () => resolve()),
+    );
+
+    const address = server.address() as { port: number };
+    const dsn = new URL(DSN);
+
+    dsn.hostname = '127.0.0.1';
+    dsn.port = String(address.port);
+
+    return { dsn: dsn.toString(), server };
 }
 
 function collect(pubSub: PgPubSub): AnyJson[] {
@@ -231,6 +271,70 @@ describe('integration: pg-pubsub against real PostgreSQL', () => {
                 assert.deepEqual(messages, [{ after: 'reconnect' }]);
             } finally {
                 await Promise.all([sub.destroy(), pub.destroy()]);
+            }
+        },
+    );
+
+    it(
+        'should survive a terminated connection whose socket closes after ' +
+            'the reconnect began',
+        async () => {
+            // the FATAL error arms a reconnect after retryDelay (200 ms); the
+            // socket closing 600 ms later makes pg emit a second 'error' on
+            // the client already replaced, which must not end the process
+            const { dsn, server } = await slowCloseProxy(600);
+            const sub = makePubSub({
+                connectionString: dsn,
+                singleListener: true,
+            });
+            const pub = makePubSub({ singleListener: false });
+
+            try {
+                await sub.connect();
+                await pub.connect();
+                await sub.listen('it_slow_close');
+
+                const messages = collect(sub);
+                const replaced = (sub as any).pgClient;
+                const reconnected = new Promise<void>(resolve =>
+                    sub.once('reconnect', () => resolve()),
+                );
+                const socketClosed = new Promise<void>(resolve =>
+                    replaced.connection.stream.once('close', () => resolve()),
+                );
+
+                await admin.query(
+                    `SELECT pg_terminate_backend(pid)
+                FROM pg_stat_activity
+                WHERE application_name = $1`,
+                    [replaced.appName],
+                );
+
+                await Promise.race([
+                    Promise.all([reconnected, socketClosed]),
+                    sleep(15000).then(() => {
+                        throw new Error('Timed out waiting for reconnect');
+                    }),
+                ]);
+
+                assert.notEqual((sub as any).pgClient, replaced);
+
+                await waitFor(
+                    () => sub.isActive('it_slow_close'),
+                    10000,
+                    're-listen',
+                );
+                await pub.notify('it_slow_close', { after: 'slow close' });
+                await waitFor(
+                    () => messages.length > 0,
+                    5000,
+                    'post-reconnect',
+                );
+
+                assert.deepEqual(messages, [{ after: 'slow close' }]);
+            } finally {
+                await Promise.all([sub.destroy(), pub.destroy()]);
+                server.close();
             }
         },
     );
