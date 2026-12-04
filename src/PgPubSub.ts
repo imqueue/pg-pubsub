@@ -933,6 +933,7 @@ export class PgPubSub extends EventEmitter {
                     pgClient: this.pgClient,
                     logger: this.logger,
                     acquireInterval: this.options.acquireInterval,
+                    lockSetup: this.options.lockSetup,
                 },
                 uniqueKey,
             );

@@ -47,4 +47,12 @@ export interface PgIpLockOptions {
      * @see PgPubSubOptions.acquireInterval
      */
     acquireInterval: number;
+
+    /**
+     * How the lock's table, functions and trigger are set up on start. See
+     * [[PgPubSubOptions.lockSetup]].
+     *
+     * @see PgPubSubOptions.lockSetup
+     */
+    lockSetup?: 'recreate' | 'ensure';
 }

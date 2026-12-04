@@ -40,6 +40,23 @@ const SCHEMA_BOOTSTRAP_RETRY_DELAY = 100;
 // recreated client (on reconnect) bootstraps afresh.
 const schemaBootstrap = new WeakMap<object, Map<string, Promise<void>>>();
 
+const NOTIFY_LOCK_BODY = `
+            BEGIN PERFORM PG_NOTIFY(OLD.channel, '1'); RETURN OLD; END; `;
+
+const DEADLOCK_CHECK_BODY = `
+            DECLARE num_apps INTEGER;
+            BEGIN
+                SELECT count(query) INTO num_apps
+                FROM pg_stat_activity
+                WHERE application_name = old_app;
+                IF num_apps > 0 THEN
+                    RAISE EXCEPTION 'Duplicate channel for app %', new_app
+                    USING DETAIL = 'LOCKED';
+                END IF;
+                RETURN new_app;
+            END; 
+            `;
+
 /**
  * Implements manageable inter-process locking mechanism over
  * existing PostgreSQL connection for a given `LISTEN` channel.
@@ -334,6 +351,12 @@ export class PgIpLock implements AnyLock {
 
         for (let attempt = 0; attempt < SCHEMA_BOOTSTRAP_RETRIES; attempt++) {
             try {
+                if (this.options.lockSetup === 'ensure') {
+                    await this.ensureLock();
+
+                    return;
+                }
+
                 await this.createSchema();
                 await Promise.all([
                     this.createLock(),
@@ -580,8 +603,7 @@ export class PgIpLock implements AnyLock {
         // noinspection SqlResolve
         await this.options.pgClient.query(`
             CREATE OR REPLACE FUNCTION ${this.schemaName}.notify_lock()
-            RETURNS TRIGGER LANGUAGE PLPGSQL AS $$
-            BEGIN PERFORM PG_NOTIFY(OLD.channel, '1'); RETURN OLD; END; $$
+            RETURNS TRIGGER LANGUAGE PLPGSQL AS $$${NOTIFY_LOCK_BODY}$$
         `);
 
         await this.options.pgClient.query(`
@@ -604,6 +626,82 @@ export class PgIpLock implements AnyLock {
     }
 
     /**
+     * Creates what the lock needs only where it is missing, in one `DO`
+     * block (so one transaction) that first takes a transaction advisory lock
+     * on the lock table's name. Copies starting together wait for each other
+     * there instead of taking table and trigger locks in opposite orders, and
+     * once everything exists not one DDL command runs.
+     *
+     */
+    private async ensureLock(): Promise<void> {
+        const schema = this.schemaName;
+        const raw = literal(SCHEMA_NAME + (this.uniqueKey ? '_unique' : ''));
+        const table = `format('%I.lock', ${raw})::regclass`;
+        const hasFunction = (name: string, body: string) => `EXISTS (
+                SELECT 1 FROM pg_proc p
+                JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = ${raw} AND p.proname = ${literal(name)}
+                    AND p.prosrc = ${literal(body)}
+            )`;
+        const hasTrigger = `EXISTS (
+                SELECT 1 FROM pg_trigger
+                WHERE tgrelid = ${table}
+                    AND tgname = 'notify_release_lock_trigger'
+            )`;
+        const columns = this.uniqueKey
+            ? `"id" CHARACTER VARYING NOT NULL PRIMARY KEY,
+                    "channel" CHARACTER VARYING NOT NULL,
+                    "app" CHARACTER VARYING NOT NULL,
+                    "created_at" TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+            : `"channel" CHARACTER VARYING NOT NULL PRIMARY KEY,
+                    "app" CHARACTER VARYING NOT NULL`;
+        const trigger = this.uniqueKey
+            ? `IF NOT EXISTS (
+                SELECT 1 FROM pg_attribute
+                WHERE attrelid = ${table} AND attname = 'created_at'
+                    AND NOT attisdropped
+            ) THEN
+                ALTER TABLE ${schema}."lock" ADD COLUMN "created_at"
+                    TIMESTAMPTZ NOT NULL DEFAULT NOW();
+            END IF;
+            IF ${hasTrigger} THEN
+                DROP TRIGGER notify_release_lock_trigger ON ${schema}.lock;
+            END IF;`
+            : `IF NOT ${hasFunction('notify_lock', NOTIFY_LOCK_BODY)} THEN
+                CREATE OR REPLACE FUNCTION ${schema}.notify_lock()
+                RETURNS TRIGGER LANGUAGE PLPGSQL AS $$${NOTIFY_LOCK_BODY}$$;
+            END IF;
+            IF NOT ${hasTrigger} THEN
+                CREATE CONSTRAINT TRIGGER notify_release_lock_trigger
+                    AFTER DELETE ON ${schema}.lock
+                    DEFERRABLE INITIALLY DEFERRED
+                    FOR EACH ROW EXECUTE PROCEDURE ${schema}.notify_lock();
+            END IF;`;
+
+        await this.options.pgClient.query(`DO $ensure$ BEGIN
+            PERFORM pg_advisory_xact_lock(hashtext(${literal(`${schema}.lock`)}));
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_namespace WHERE nspname = ${raw}
+            ) THEN
+                CREATE SCHEMA ${schema};
+            END IF;
+            IF to_regclass(format('%I.lock', ${raw})) IS NULL THEN
+                CREATE TABLE ${schema}."lock" (
+                    ${columns}
+                );
+            END IF;
+            ${trigger}
+            IF NOT ${hasFunction('deadlock_check', DEADLOCK_CHECK_BODY)} THEN
+                CREATE OR REPLACE FUNCTION ${schema}.deadlock_check(
+                    old_app TEXT,
+                    new_app TEXT
+                )
+                RETURNS TEXT LANGUAGE PLPGSQL AS $$${DEADLOCK_CHECK_BODY}$$;
+            END IF;
+        END $ensure$`);
+    }
+
+    /**
      * Creates deadlocks check routine used on lock acquaintance
      *
      */
@@ -613,19 +711,7 @@ export class PgIpLock implements AnyLock {
                 old_app TEXT,
                 new_app TEXT
             )
-            RETURNS TEXT LANGUAGE PLPGSQL AS $$
-            DECLARE num_apps INTEGER;
-            BEGIN
-                SELECT count(query) INTO num_apps
-                FROM pg_stat_activity
-                WHERE application_name = old_app;
-                IF num_apps > 0 THEN
-                    RAISE EXCEPTION 'Duplicate channel for app %', new_app
-                    USING DETAIL = 'LOCKED';
-                END IF;
-                RETURN new_app;
-            END; 
-            $$
+            RETURNS TEXT LANGUAGE PLPGSQL AS $$${DEADLOCK_CHECK_BODY}$$
         `);
     }
 }

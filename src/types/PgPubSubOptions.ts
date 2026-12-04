@@ -114,6 +114,23 @@ export interface PgPubSubOptions extends ClientConfig {
      *
      */
     handleSignals: boolean;
+
+    /**
+     * How a lock sets up its table, functions and trigger on start.
+     *
+     * - `'recreate'`, the default: as before, the trigger is dropped and
+     *   created again on every start. Two processes starting at the same
+     *   moment can deadlock on it (`40P01`) and retry.
+     * - `'ensure'`: one transaction that first takes an advisory lock on the
+     *   lock table's name, then creates only what is missing (a function
+     *   only when its body differs). Processes starting together wait for
+     *   each other instead of deadlocking, and once everything exists a start
+     *   runs no DDL at all.
+     *
+     * A process on `'recreate'` beside one on `'ensure'` can still deadlock
+     * while both are starting; two on `'ensure'` cannot.
+     */
+    lockSetup?: 'recreate' | 'ensure';
 }
 
 /**
@@ -130,4 +147,5 @@ export const DefaultOptions: PgPubSubOptions = Object.freeze({
     filtered: false,
     executionLock: EXECUTION_LOCK,
     handleSignals: false,
+    lockSetup: 'recreate',
 });

@@ -256,6 +256,31 @@ enable this feature, you can bypass `executionLock` as option and set it to
 > only notify message. If this important to you and your system will lave data
 > leaks you need to ensure that payloads are unique.
 
+### Several processes starting at once
+
+On every start a lock drops its release trigger and creates it again. Dropping
+a trigger locks the lock table and the trigger itself, and two processes
+starting at the same moment can take those locks in opposite orders: one of
+them then fails with a deadlock (`40P01`) and retries. In a local test this
+happened twice in 450 pairs of processes starting together.
+
+Pass `lockSetup: 'ensure'` to set the lock up without that race:
+
+~~~typescript
+const pubSub = new PgPubSub({ connectionString, lockSetup: 'ensure' });
+~~~
+
+The set-up then runs as one transaction. It first takes an advisory lock on the
+lock table's name, so processes starting together wait for each other, and then
+creates only what is missing: the schema, the table, a function whose body
+differs, the trigger. Once everything exists, a start runs no DDL at all. In
+the same test, 450 pairs of processes starting together under `'ensure'` had
+no deadlock.
+
+The default, `'recreate'`, behaves as before. During a rollout, a process on
+`'recreate'` beside one on `'ensure'` can still meet the old deadlock; two
+on `'ensure'` cannot.
+
 ## Operational Notes (since 3.0.0)
 
 - **Error handling**: always subscribe to the `'error'` event. Connection
