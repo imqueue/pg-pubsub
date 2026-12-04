@@ -101,6 +101,69 @@ describe('IPCLock', () => {
         });
     });
     describe('init()', () => {
+        it('sets up in one guarded block under lockSetup ensure', async () => {
+            const own = new Client() as PgClient;
+            const sent: string[] = [];
+            const query = own.query.bind(own);
+
+            (own as any).query = async (text: string) => {
+                sent.push(text);
+
+                return query(text);
+            };
+
+            const ensured = new PgIpLock('LockEnsure', {
+                pgClient: own,
+                logger: console,
+                acquireInterval: ACQUIRE_INTERVAL,
+                lockSetup: 'ensure',
+            });
+
+            try {
+                await ensured.init();
+            } finally {
+                await ensured.destroy();
+            }
+
+            const setup = sent.filter(text => /CREATE|DROP/.test(text));
+
+            assert.equal(setup.length, 1);
+            assert.match(
+                setup[0],
+                /^DO \$ensure\$ BEGIN\s+PERFORM pg_advisory_xact_lock/,
+            );
+            assert.doesNotMatch(setup[0], /DROP TRIGGER/);
+        });
+
+        it('drops and creates the trigger by default, as before', async () => {
+            const own = new Client() as PgClient;
+            const sent: string[] = [];
+            const query = own.query.bind(own);
+
+            (own as any).query = async (text: string) => {
+                sent.push(text);
+
+                return query(text);
+            };
+
+            const recreated = new PgIpLock('LockRecreate', {
+                pgClient: own,
+                logger: console,
+                acquireInterval: ACQUIRE_INTERVAL,
+            });
+
+            try {
+                await recreated.init();
+            } finally {
+                await recreated.destroy();
+            }
+
+            assert.ok(sent.some(text => /DROP TRIGGER IF EXISTS/.test(text)));
+            assert.ok(
+                sent.some(text => /CREATE CONSTRAINT TRIGGER/.test(text)),
+            );
+        });
+
         beforeEach(() => {
             ['createSchema', 'createLock', 'createDeadlockCheck', 'listen'].map(
                 method => makeSpy(lock as any, method),
